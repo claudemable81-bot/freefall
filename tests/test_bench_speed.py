@@ -199,3 +199,30 @@ def test_find_bar_opens_in_both_pixels_and_accessibility_table(bench):
     assert fixture.elements()[-1]["id"] == "find-field"
     assert not fixture.apply("press cmd+f")
     assert fixture.render() == shown
+
+
+def test_local_find_waits_for_render_and_accepts_actual_transcript(bench, tmp_path, monkeypatch):
+    from freefall.audio import local_speech
+    from freefall.server import dispatch, session
+
+    class Recognizer:
+        def __init__(self, name, language):
+            self.name = name
+
+        async def warm(self):
+            self.ready = True
+
+        async def transcribe(self, pcm, rate):
+            assert self.ready and pcm and rate == 24000
+            return "Open the fine bar."
+
+    original = session.make_stt
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(dispatch, "SCRIPTED_VENDORS", set(dispatch.SCRIPTED_VENDORS))
+    monkeypatch.setattr(local_speech, "LocalTranscription", Recognizer)
+    config = args(tmp_path, scenario="find", local_stt="canary:180m-flash", render_ms=100)
+    (result,) = asyncio.run(bench.main_async(config))["find"]
+    assert session.make_stt is original
+    assert result["ok"] and result["planner_turns"] == 0
+    assert result["recognized_title"] == "Open the fine bar."
+    assert result["find_visible_ms"] >= result["action_ms"]

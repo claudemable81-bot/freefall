@@ -4,7 +4,11 @@
     .venv/bin/python scripts/bench_speed.py --runs 5 --scenario search
     PYTHONPATH=/other/checkout/src .venv/bin/python scripts/bench_speed.py --label before
 
-No microphone, no screen, no model, no network. Each run plays a spoken
+With --local-stt parakeet:v3 --scenario find (or scroll), a warmed
+on-device recognizer processes the audio. The simulated target is Safari
+and the planner cannot supply the expected shortcut. No downloads.
+
+By default, no microphone, no screen, no model, no external network. Each run plays a spoken
 request from tests/fixtures/voice-bench (committed WAVs made with macOS
 `say`) through the brain's real wire: the
 binary PCM path a client mic uses, then `input.audio.end`. The brain is the
@@ -446,23 +450,25 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             last_table[:] = [f"e{frame_seq}", els]
             await event("ax.elements", table=last_table[0], frame_seq=frame_seq, frame=[W, H], elements=els)
 
-        find_shown = False
+        find_shown = asyncio.Event()
 
         async def frame(changed):
-            nonlocal seq, find_shown
+            nonlocal seq
             seq += 1
             showing_find = fx.find_open
             await ws.send(HEADER.pack(1, time.monotonic() - t0, seq) + fx.render())
-            find_shown = showing_find
+            if showing_find:
+                mark("find_visible")
+                find_shown.set()
             await event("media.frame.meta", seq=seq, width=W, height=H, display=1, scale=2.0, changed_rect=changed)
-            spawn(send_table(seq))
+            spawn(send_table, seq)
 
         background: set[asyncio.Task] = set()
 
-        def spawn(coro) -> None:
+        def spawn(func, *values) -> None:
             async def quiet():
                 try:
-                    await coro
+                    await func(*values)
                 except ConnectionClosed:
                     pass  # the run ended while this frame or table was on its way
 
@@ -520,7 +526,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             modes=["dry-run", "background"],
             mode="background",
             input_backend="sim",
-            target_app="FixtureSim",
+            target_app="Safari" if getattr(args, "local_stt", None) else "FixtureSim",
         )
         await frame([0, 0, W, H])
         hb = asyncio.create_task(heartbeat())
@@ -572,13 +578,17 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
                                 mark("action")
                                 acted.append(c["line"])
                             if changed:
-                                spawn(later_frame())
+                                spawn(later_frame)
                     if kind == "confirm.request":
                         await event("confirm.reply", confirm_id=data["confirm_id"], approved=True)
                     elif kind == "task.updated" and data.get("state") in ("done", "stopped"):
-                        if data.get("title") == sc.transcript:
+                        if getattr(args, "local_stt", None) or data.get("title") == sc.transcript:
                             final.update(data)
                             mark("done")
+                            # An instant shortcut can finish before its first
+                            # rendered frame. Preserve both distinct times.
+                            if sc.expect == "find" and fx.find_open:
+                                await find_shown.wait()
                             done.set()
                             break
                     elif kind == "error" and data.get("code") in ("audio", "audio_busy", "audio_empty"):
@@ -597,7 +607,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             "search": fx.result == "Results for Jev",
             "answer": any("No search yet" in s for s in said),
             "scroll": fx.scrolled > 0,
-            "find": fx.find_open and find_shown,
+            "find": fx.find_open and find_shown.is_set(),
             "click": fx.result != "No search yet",
         }[sc.expect]
     )
@@ -616,6 +626,8 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
         "answer_ms": since("answer"),
         "done_ms": since("done"),
         "acted": acted,
+        "find_visible_ms": since("find_visible"),
+        "recognized_title": final.get("title"),
     }
 
 
@@ -641,6 +653,13 @@ async def _run_all(args) -> dict:
     stt_holder: dict = {}
     session_mod.make_stt = lambda spec, cfg: stt_holder["stt"]  # the stand-in, for this process only
     overrides = {"provider": "fake:scripted", "decider": "fake", "runs_dir": str(runs_dir), "stt": "fake:"}
+    local = getattr(args, "local_stt", None)
+    if local:
+        from freefall.audio.local_speech import LocalTranscription
+
+        recognizer = LocalTranscription(local, "en")
+        await recognizer.warm()
+        overrides.update(stt=local, stt_early="auto")
     codex_settings = None
     if args.planner == "codex-stub":
         exe, codex_settings = make_codex_stub(scratch / "codex-stub")
@@ -656,7 +675,8 @@ async def _run_all(args) -> dict:
             pcm_clean = load_pcm(name)
             speech_end_s = last_voiced_s(pcm_clean)
             script = scratch / f"speed-script-{args.label}-{name}.txt"
-            script.write_text(sc.script)
+            # A scripted response must never rescue a recognition failure.
+            script.write_text('done "no shortcut"\n' if local else sc.script)
             if codex_settings is not None:
                 turns = [[ln for ln in t.splitlines() if ln.strip()] for t in sc.script.split("---")]
                 codex_settings.write_text(
@@ -667,7 +687,7 @@ async def _run_all(args) -> dict:
             runs = []
             for i in range(1, args.runs + 1):
                 jitter = lambda: rng.uniform(1 - args.jitter, 1 + args.jitter)  # noqa: E731
-                stt_holder["stt"] = BenchSTT(sc.transcript, args.stt_ms * jitter() / 1000)
+                stt_holder["stt"] = recognizer if local else BenchSTT(sc.transcript, args.stt_ms * jitter() / 1000)
                 os.environ.update(
                     FREEFALL_FAKE_SCRIPT_FILE=str(script),
                     FREEFALL_FAKE_TTFT_MS=str(args.ttft_ms * jitter()),
@@ -704,10 +724,14 @@ async def _run_all(args) -> dict:
 
 
 async def main_async(args) -> dict:
+    from freefall.server import session
+
+    original_stt = session.make_stt
     undo = count_model_frames()
     try:
         return await _run_all(args)
     finally:
+        session.make_stt = original_stt
         undo()  # tests run in the same process: leave the classes as they were
 
 
@@ -764,6 +788,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--port", type=int, default=8793)
     ap.add_argument("--endpoint", default="vad", help="vad (energy endpoint) or release:MS (push to talk)")
+    ap.add_argument("--local-stt", choices=["parakeet:v3", "canary:180m-flash"], help="use an installed speech model")
     ap.add_argument("--stt-ms", type=float, default=300, help="simulated speech-to-text time for one request")
     ap.add_argument("--ttft-ms", type=float, default=1200, help="simulated model time to first token")
     ap.add_argument("--decide-ms", type=float, default=400, help="simulated decision latency")
@@ -793,6 +818,8 @@ def main() -> int:
         help="end of speech only: replay every fixture (plus a fan and a cough) through the energy endpoint",
     )
     args = ap.parse_args()
+    if args.local_stt and (args.scenario not in {"find", "scroll"} or args.replay or args.planner != "fake"):
+        ap.error("--local-stt requires --scenario find or scroll with the default planner and no --replay")
     if not args.endpoint == "vad" and not args.endpoint.startswith("release:"):
         ap.error("--endpoint is vad or release:MS")
     import freefall
@@ -822,7 +849,8 @@ def main() -> int:
             if args.planner == "codex-stub"
             else f"ttft {args.ttft_ms:.0f} ms, "
         )
-        + f"stt {args.stt_ms:.0f} ms, decision {args.decide_ms:.0f} ms, "
+        + (f"warm {args.local_stt}, " if args.local_stt else f"stt {args.stt_ms:.0f} ms, ")
+        + f"decision {args.decide_ms:.0f} ms, "
         + (f"busy screen every {args.busy_ms:.0f} ms, " if args.busy_screen else "")
         + f"jitter {args.jitter:.2f}\nmachine: {machine()}\ndate: {time.strftime('%Y-%m-%d')}\n"
         "ms from the end of speech"
@@ -835,7 +863,7 @@ def main() -> int:
     )
     print("\n" + summary)
     print(table(results))
-    return 0
+    return int(bool(args.local_stt and any(not r["ok"] for r in results[args.scenario])))
 
 
 if __name__ == "__main__":
