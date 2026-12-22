@@ -383,6 +383,8 @@ class Session:
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
+        self._checking_scroll = None
+        self._next_scroll = None
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # release point reserved for on-device speech fallback
         self.telemetry = None  # also set by the bench for planner runs
@@ -1105,6 +1107,25 @@ class Session:
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        # Never wait inside receive(): the next frame, acknowledgement or
+        # Stop arrives over this same connection.
+        if (
+            user
+            and key is None
+            and provider is None
+            and mode is None
+            and decider is None
+            and self._checking_scroll is not None
+            and self._next_scroll is None
+            and not self.stopping
+            and not self.guard_tripped()
+            and self._checking_scroll == self._scroll_context()
+            and not routines.match(self.routines, text)
+        ):
+            follow = instant.match(text, last_scroll=self.last_scroll, now=self.clock.now())
+            if follow and follow.kind in ("scroll", "repeat"):
+                self._next_scroll = (text, follow, pointer, time.monotonic())
+                return {"state": "queued"}
         self.idle()
         if not text.strip():
             raise ValueError("empty task")
@@ -1333,7 +1354,23 @@ class Session:
         "unchecked": "scroll sent, but no new screen frame came to check that anything moved.",
     }
 
-    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None):
+    def _scroll_context(self):
+        front = self.target_app or self.state.get("frontmost_app")
+        frame = self.ring.newest()
+        if not front or not frame or self.frames_held is not None:
+            return None
+        return (
+            self.mode,
+            front,
+            self.state.get("frontmost_bundle"),
+            frame.meta.get("display"),
+            frame.meta.get("region"),
+            frame.width,
+            frame.height,
+            self._frame_generation,
+        )
+
+    def start_instant(self, text, intent, mode=None, decider=None, user=False, *, pointer=None, deadline=None):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
         self.mode = mode or self.mode
         t = self.tasks.add(text, activate=True)
@@ -1344,7 +1381,10 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        self.job = asyncio.create_task(self.run_instant(t, intent, decider, pointer=pointer))
+        context = self._scroll_context() if user and intent.kind in ("scroll", "repeat") else None
+        self.job = asyncio.create_task(
+            self.run_instant(t, intent, decider, pointer=pointer, context=context, deadline=deadline)
+        )
         return self.describe(t)
 
     def pointer_px(self, frame, pointer):
@@ -1353,11 +1393,12 @@ class Session:
         frame centre and a typed "click" asks the user to point and say it."""
         return instant.pointer_in_frame(pointer["x"], pointer["y"], frame, self.displays) if pointer else None
 
-    async def run_instant(self, t, intent, decider=None, *, pointer=None):
+    async def run_instant(self, t, intent, decider=None, *, pointer=None, context=None, deadline=None):
         """The matched lines go through the same safety gate, mode checks and
         client acknowledgements as a model's lines; no model is called."""
         b = None
         status = "stopped"
+        pending = None
         try:
             async with asyncio.timeout(self.cfg.max_seconds):
                 await self.fresh(allow_held=True)
@@ -1370,6 +1411,10 @@ class Session:
                     raise instant.InstantError("No screen frame yet: Freefall needs Screen Recording to act.")
                 lines = instant.plan(intent, frame.width, frame.height, self.pointer_px(frame, pointer))
                 await self.publish_tasks()
+                if deadline is not None and (
+                    time.monotonic() >= deadline or self.guard_tripped() or context != self._scroll_context()
+                ):
+                    raise instant.InstantError("Scroll context changed or expired. Please repeat.")
                 await b.raw(lines)
                 failed = [m for m in b.timings if m.extra.get("error") or m.extra.get("verdict") == "deny"]
                 ran = not failed and len(b.timings) >= len(lines)
@@ -1378,7 +1423,12 @@ class Session:
                 # ignores the event): it is done only when the screen shows it.
                 moved = True
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
-                    moved = await b.screen_moved()
+                    self._checking_scroll = context
+                    try:
+                        moved = await b.screen_moved()
+                        pending = self._next_scroll
+                    finally:
+                        self._checking_scroll = self._next_scroll = None
             self.tasks.note("instant: " + "; ".join(b.confirmed), t.id)
             if ran and moved is not True:
                 self.stopped.add(t.id)
@@ -1429,6 +1479,19 @@ class Session:
         self.tasks.done(t.id)
         self.current = None
         await self.publish_tasks()
+        if pending and status == "done":
+            text, follow, point, received = pending
+            if (
+                not self.stopping
+                and not self.guard_tripped()
+                and self.job is asyncio.current_task()
+                and time.monotonic() - received < 1.0
+                and context == self._scroll_context()
+                and (self.mode != "drive" or self.consent)
+            ):
+                self.start_instant(text, follow, user=True, pointer=point, deadline=received + 1.0)
+                return
+            await self.emit("error", code="instant", message="Scroll context changed or expired. Please repeat.")
         await self.label("Listening")
 
     def _log_instant(self, kind, status, timings):

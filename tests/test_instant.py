@@ -645,3 +645,59 @@ def test_second_request_cannot_redirect_a_click_waiting_for_a_frame(monkeypatch)
             assert command["line"] == "click 20 20"
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["success", "switch", "late_switch", "stop", "unchanged"])
+def test_followup_waits_for_verified_scroll_and_same_app(monkeypatch, outcome):
+    NoNetwork(monkeypatch)
+
+    async def wait_until(check):
+        async with asyncio.timeout(2):
+            while not check():
+                await asyncio.sleep(0.001)
+
+    async def run():
+        async with client("drive") as (ws, s):
+            s.cfg.app_response_timeout_s = 0.5
+            await send(ws, "client.state", frontmost_app="Safari")
+            await send(ws, "input.text.append", text="scroll down 2")
+            first = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, first)
+            await wait_until(lambda: s._checking_scroll is not None)
+            original = s.job
+            await send(ws, "input.text.append", text="a little more", pointer=dict(x=110, y=60))
+            await wait_until(lambda: s._next_scroll is not None)
+            assert s.job is original
+            if outcome == "stop":
+                await s.stop()
+                assert s._next_scroll is None and original.cancelled()
+                return
+            if outcome == "late_switch":
+                fresh = s.fresh
+
+                async def switch_during_frame_wait(**kwargs):
+                    await fresh(**kwargs)
+                    s.state["frontmost_app"] = "Mail"
+
+                monkeypatch.setattr(s, "fresh", switch_during_frame_wait)
+            if outcome == "switch":
+                await send(ws, "client.state", frontmost_app="Mail")
+            await page_moved(ws, s, "white" if outcome == "unchanged" else "gray")
+            await asyncio.wait_for(original, 2)
+            assert s._next_scroll is None
+            if outcome == "late_switch":
+                assert "context changed" in (await until(ws, "error", code="instant"))["message"]
+                await asyncio.wait_for(s.job, 2)
+                assert s.stopped
+                return
+            if outcome != "success":
+                assert s.job is original
+                return
+            second = (await until(ws, "computer.commands"))["cmds"][0]
+            assert second["line"] == "scroll 20 20 0 120"
+            await ack(ws, second)
+            await page_moved(ws, s, "silver")
+            await asyncio.wait_for(s.job, 2)
+            assert not s.stopped
+
+    asyncio.run(run())
