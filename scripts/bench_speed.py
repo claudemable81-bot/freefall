@@ -481,7 +481,8 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             i = 0
             tail = noise(step // 2, rng)
             while True:
-                at = start + i * CHUNK_S
+                # A microphone can deliver a buffer only after capturing it.
+                at = start + (i + 1) * CHUNK_S
                 await asyncio.sleep(max(0.0, at - time.monotonic()))
                 chunk = pcm[i * step : (i + 1) * step] or tail
                 await ws.send(HEADER.pack(2, time.monotonic() - t0, i + 1) + chunk)

@@ -147,6 +147,9 @@ def test_trace_runs_offline_through_the_real_wire(bench, tmp_path, monkeypatch, 
     assert search["feedback_ms"] <= search["action_ms"] and search["planner_turns"] >= 1
     assert answer["action_ms"] is None and answer["feedback_ms"] <= answer["answer_ms"]
     assert scroll["planner_turns"] == 0 and scroll["action_ms"] is not None
+    a.endpoint, a.scenario, a.port = "release:0", "scroll", free_port()
+    (released,) = asyncio.run(bench.main_async(a))["scroll"]
+    assert 0 <= released["endpoint_ms"] <= released["feedback_ms"], released
     click = results["click"][0]
     assert click["ok"] and click["pointer_ms"] is not None and click["pointer_ms"] <= click["action_ms"], click
 
