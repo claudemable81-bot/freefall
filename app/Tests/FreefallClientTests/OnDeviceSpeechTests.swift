@@ -11,6 +11,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     var allowed: Bool
     var result: Result<String, Error>
     var heard: [Data] = []
+    var delay: (() async -> Void)?
 
     init(onDevice: Bool = true, allowed: Bool = true, result: Result<String, Error> = .success("open safari")) {
         self.onDevice = onDevice
@@ -22,6 +23,7 @@ final class FakeRecognizer: OnDeviceRecognizer {
     func authorize() async -> Bool { allowed }
     func transcribe(_ pcm: Data, locale: Locale) async throws -> String {
         heard.append(pcm)
+        await delay?()
         return try result.get()
     }
 }
@@ -155,5 +157,38 @@ final class FakeRecognizer: OnDeviceRecognizer {
         s.endAudio()
         s.sendAudio(PCMChunker.littleEndian([8]), seq: 4)  // after release (Live streams this way): not kept
         #expect(s.talkPCM == PCMChunker.littleEndian([7]))
+    }
+
+    @Test func lateFallbackCannotConsumeNewRecording() throws {
+        let (s, sent, _) = session(FakeRecognizer())
+        talk(s)
+        let first = try #require(sent().last?.id)
+        talk(s)
+        let second = try #require(sent().last?.id)
+        #expect(first != second)
+        let error: JSONValue = ["code": .string("audio"), "message": .string("retry"),
+                                "speech_fallback": .bool(true), "speech_id": .string(first)]
+        s.handle(Envelope(type: EventType.error, ts: 0, data: error))
+        #expect(s.talkPCM == PCMChunker.littleEndian([100, -100, 200, 50]))
+    }
+
+    @Test func stopOrNewTalkInvalidatesPendingOnDeviceResult() async throws {
+        for stop in [true, false] {
+            let recognizer = FakeRecognizer()
+            let (s, sent, _) = session(recognizer)
+            let (waiting, ready) = AsyncStream<Void>.makeStream()
+            let (blocked, release) = AsyncStream<Void>.makeStream()
+            recognizer.delay = {
+                ready.finish()
+                for await _ in blocked {}
+            }
+            talk(s)
+            audioError(s, fallback: true)
+            for await _ in waiting {}
+            if stop { s.userStop() } else { s.beginTalk() }
+            release.finish()
+            try await Task.sleep(nanoseconds: 30_000_000)
+            #expect(!sent().contains { $0.type == EventType.inputTextAppend })
+        }
     }
 }

@@ -111,31 +111,29 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
         let request = Self.request()
         request.append(buffer)
         request.endAudio()
-        let once = Once()
-        return try await withCheckedThrowingContinuation { c in
-            _ = recognizer.recognitionTask(with: request) { result, error in
+        try Task.checkCancellation()
+        // The recognizer may report both an error and a late result. Stream
+        // termination is idempotent and cancellation wakes the waiter even
+        // if the system never delivers another callback.
+        let results = AsyncThrowingStream<String, Error> { continuation in
+            let task = recognizer.recognitionTask(with: request) { result, error in
                 if let error {
-                    if once.take() { c.resume(throwing: error) }
+                    continuation.finish(throwing: error)
                 } else if let result, result.isFinal {
                     let text = result.bestTranscription.formattedString
-                    if once.take() {
-                        if text.isEmpty { c.resume(throwing: OnDeviceSpeechError.nothingHeard) } else { c.resume(returning: text) }
-                    }
+                    if !text.isEmpty { continuation.yield(text) }
+                    continuation.finish()
                 }
             }
+            continuation.onTermination = { reason in
+                if case .cancelled = reason { task.cancel() }
+            }
         }
-    }
-}
-
-/// Resumes a continuation once, whichever callback comes first.
-final class Once: @unchecked Sendable {
-    private let lock = NSLock()
-    private var done = false
-    func take() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
-        return true
+        for try await text in results {
+            try Task.checkCancellation()
+            return text
+        }
+        try Task.checkCancellation()
+        throw OnDeviceSpeechError.nothingHeard
     }
 }

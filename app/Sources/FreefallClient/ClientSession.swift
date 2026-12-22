@@ -509,6 +509,7 @@ public final class ClientSession {
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
     public func sendText(_ text: String, replay: Bool = false) {
+        if releaseID != nil { discardFallback() }
         resumeInput()
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
@@ -540,6 +541,15 @@ public final class ClientSession {
     }
 
     let talk = TalkAudio()
+    private var releaseID: String?
+    private var fallbackTask: Task<Void, Never>?
+
+    private func discardFallback() {
+        releaseID = nil
+        fallbackTask?.cancel()
+        fallbackTask = nil
+        talk.begin(keeping: false)
+    }
     /// The kept recording (tests).
     var talkPCM: Data { talk.copy }
     var saidOnDeviceNotice = false
@@ -548,17 +558,23 @@ public final class ClientSession {
     /// Apple's on-device speech tries the copy kept on this Mac. The text goes
     /// to the brain like a typed request; when nothing on this Mac can
     /// transcribe it, the brain's message (which says what to set up) shows.
-    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent) async {
+    func transcribeOnDevice(_ pcm: Data, after e: ErrorEvent, release: String) async {
+        guard !Task.isCancelled else { return }
         let recognizer = config.onDeviceSpeech
         let locale = config.speechLocale
         let choice = await SpeechFallback.choose(brainAsked: e.speech_fallback == true, recognizer: recognizer,
                                                  locale: locale, hasAudio: !pcm.isEmpty)
         var text: String?
-        if choice == .appleOnDevice, let recognizer {
+        if !Task.isCancelled, choice == .appleOnDevice, let recognizer {
             text = try? await recognizer.transcribe(pcm, locale: locale)
         }
         let heard = text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        await MainActor.run { self.finishOnDevice(heard, after: e) }
+        await MainActor.run {
+            guard !Task.isCancelled, self.releaseID == release, !self.stopped else { return }
+            self.releaseID = nil
+            self.fallbackTask = nil
+            self.finishOnDevice(heard, after: e)
+        }
     }
 
     func finishOnDevice(_ text: String, after e: ErrorEvent) {
@@ -580,6 +596,7 @@ public final class ClientSession {
 
     /// Push to talk pressed (not Live, which streams continuously).
     public func beginTalk() {
+        discardFallback()
         talk.begin(keeping: config.onDeviceSpeech != nil)
     }
 
@@ -589,7 +606,11 @@ public final class ClientSession {
     public func endAudio() {
         talk.end()
         let p = Displays.pointer
-        send(EventType.inputAudioEnd, ["pointer": ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())])
+        let point = ClientState.Point(x: Double(p.x).rounded(), y: Double(p.y).rounded())
+        guard mayTalk, let data = try? JSONValue.from(["pointer": point]) else { return }
+        let end = Envelope(type: EventType.inputAudioEnd, session: sessionID, ts: clock.now(), data: data)
+        releaseID = end.id
+        connection.send(end)
     }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
@@ -635,6 +656,7 @@ public final class ClientSession {
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil) {
+        discardFallback()
         stopped = false
         tap?.resetKillSwitch()
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
@@ -906,6 +928,7 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
+                if l.label == "Paused" { discardFallback() }
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
                     halt(nack: nil)
@@ -973,9 +996,10 @@ public final class ClientSession {
         case EventType.error:
             if let e = try? env.payload(ErrorEvent.self) {
                 if e.code == "audio", e.speech_fallback == true, config.onDeviceSpeech != nil {
+                    guard let release = releaseID, !stopped, e.speech_id == nil || e.speech_id == release else { return }
                     let pcm = talk.take()
                     if !pcm.isEmpty {
-                        Task { await self.transcribeOnDevice(pcm, after: e) }
+                        fallbackTask = Task { await self.transcribeOnDevice(pcm, after: e, release: release) }
                         return
                     }
                 }
@@ -1363,6 +1387,7 @@ public final class ClientSession {
 
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
+        if scope == .escape || stopped { discardFallback() }
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop

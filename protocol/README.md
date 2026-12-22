@@ -85,3 +85,16 @@ confirmation and client acknowledgment. An unresolved step passes the
 original request and progress to the configured planner. A denial, a stop
 or an uncertain acknowledgment ends the run. Guide never acts. Clients
 without this capability keep the ordinary task flow.
+
+## Overlapping push-to-talk recordings
+
+Use a distinct envelope `id` for each `input.audio.end`. The session accepts
+two simultaneous recognitions. A newer voiced release replaces a request
+that is still being transcribed. Stop from either recording takes priority.
+A third overlapping recording or an overlap without distinct IDs receives
+`audio_busy`. Recordings remain separate.
+
+An audio error with `speech_fallback: true` can include `speech_id`, the
+original release envelope ID. Before using its local audio copy, the Mac
+client checks that the ID matches the latest release. It discards an
+unfinished fallback when the user stops or starts another request.

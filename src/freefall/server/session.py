@@ -310,6 +310,7 @@ class Session:
         self.fresh_after = None
         self.capture = None
         self.transcription = None
+        self._recognitions = {}  # task -> release event id, at most two outstanding
         # Transcribes push to talk in the pause before the keys are released
         # (audio/early.py); one per recording, handed to listen() at the end.
         # It only transcribes: nothing is planned or run before the release.
@@ -650,6 +651,20 @@ class Session:
         pointer, self.request_pointer = self.request_pointer, None
         await self.listen(b"", transcript=text, pointer=pointer)
 
+    def _stale_speech(self):
+        task = asyncio.current_task()
+        return task in self._recognitions and (task is not self.transcription or self.stopping or task.cancelling())
+
+    async def _wait_for_spoken_stop(self):
+        # Recognition runs concurrently. Before starting an action or asking
+        # Apple to retry, let an older recording stop us. asyncio.wait never
+        # propagates cancellation back to the task doing the stopping.
+        current = asyncio.current_task()
+        if current is self.transcription:
+            older = [task for task in self._recognitions if task is not current and not task.done()]
+            if older:
+                await asyncio.wait(older)
+
     async def listen(self, pcm, early=None, transcript: str | None = None, *, pointer=None):
         try:
             failure = None
@@ -666,17 +681,23 @@ class Session:
             # Speech-to-text writes noise as tags ("[BLANK_AUDIO]", "(coughing)"):
             # those are not a request, so nothing is planned for them.
             text = clean_transcript(text)
+            # A newer release supersedes an unstarted request. Either voice
+            # can still stop the session, even if recognition finished late.
+            stop_word = is_stop(text)
+            if self._stale_speech() and (self.stopping or not stop_word):
+                return
             if not text:
                 await self.emit("error", code="audio", message="No speech heard")
                 return
             failure = "Speech recognized. Task did not start."
-            if is_stop(text):
+            if stop_word:
                 # "stop", "arrête", "توقف" ...: stop like Esc twice, even while
                 # a task runs (a new task would only be refused as busy).
                 failure = "Heard stop. Could not stop the task."
                 await self.stop()
                 return
-            if not self.guard_tripped():
+            await self._wait_for_spoken_stop()
+            if not self.guard_tripped() and not self._stale_speech():
                 await self.start(text, user=True, pointer=pointer)  # spoken by the user
         except MissingSTTKey as exc:
             await self.audio_error(
@@ -731,10 +752,18 @@ class Session:
         recording, so the app may transcribe its own copy on device
         (`speech_fallback`, Apple's on-device speech on macOS)."""
         if fallback:
+            await self._wait_for_spoken_stop()
+        if self._stale_speech():
+            return
+        extra = {}
+        if fallback:
             self.request_pointer = pointer
+            extra["speech_fallback"] = True
+            if release := self._recognitions.get(asyncio.current_task()):
+                extra["speech_id"] = release
         self.last_error = detail
         log(f"push to talk: {short} {redact(detail)}" if detail != short else f"push to talk: {short}")
-        await self.emit("error", code="audio", message=short, **({"speech_fallback": True} if fallback else {}))
+        await self.emit("error", code="audio", message=short, **extra)
 
     async def receive(self, msg):
         if isinstance(msg, bytes):
@@ -787,7 +816,16 @@ class Session:
                 # Both are ordinary at the talk keys, not protocol errors: a
                 # tap shorter than the mic's start-up sends no PCM, and a
                 # second utterance can end while the first is transcribing.
-                if self.transcription and not self.transcription.done():
+                # Only identified releases can correlate an on-device retry.
+                # Keep one slot for a correction or Stop, without an unbounded
+                # queue of recordings or provider calls.
+                release = event.get("id")
+                if not isinstance(release, str) or not 0 < len(release) <= 128:
+                    release = None
+                active = [key for task, key in self._recognitions.items() if not task.done()]
+                if self.stopping or (
+                    active and (len(active) >= 2 or not release or None in active or release in active)
+                ):
                     self.drop_audio()  # never prepend it to the next utterance
                     await self.emit("error", code="audio_busy", message="Still transcribing, try again")
                     return
@@ -796,10 +834,17 @@ class Session:
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
+                if active and not heard_speech(self.audio, 24000):
+                    self.drop_audio()
+                    return
                 self.request_pointer = None
                 pointer = _point(d.get("pointer"))
                 early, self.early = self.early, None
                 self.transcription = asyncio.create_task(self.listen(bytes(self.audio), early, pointer=pointer))
+                self._recognitions[self.transcription] = release
+                self.transcription.add_done_callback(self._recognitions.pop)
+                if early is not None:
+                    self.transcription.add_done_callback(lambda _: early.cancel())
                 self.audio.clear()
             case "input.text.append":
                 replay = d.get("replay", False)
@@ -1742,7 +1787,7 @@ class Session:
                 # Live `task stop` tool runs this and must finish it).
                 tools = self.live.cancel_tools()
             self.fresh_after = self.clock.now()
-            for job in (self.transcription, self.job):
+            for job in (*self._recognitions, self.job):
                 if job and not job.done() and job != asyncio.current_task():
                     job.cancel()
                     cancelled.append(job)
