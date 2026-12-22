@@ -32,15 +32,37 @@ def heard_speech(pcm: bytes, rate: int) -> bool:
 
 
 # [BLANK_AUDIO], [ Silence ], (coughs), (music), *laughs*, ♪ ... ♪
-_TAGS = re.compile(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫]+")
+_TAGS = re.compile(r"\[[^\[\]]*\]|\([^()]*\)|\*[^*]*\*|[♪♫]+")
+
+
+# Treat a recording made entirely of tags as noise. In mixed speech,
+# parentheses, square brackets and Markdown can carry instructions or
+# literal text. Strip only recognized sound labels outside quoted spans.
+_SOUND = re.compile(
+    r"blank[_ ]audio|silence|no speech|inaudible|unintelligible|(?:background )?(?:music|noise)|"
+    r"cough(?:s|ing)?|laugh(?:s|ing|ter)?|sigh(?:s|ing)?|applause|clapping|gunshot|breathing|static",
+    re.I,
+)
+_QUOTED = re.compile(r""""[^"]*"|“[^“”]*”|‘[^‘’]*’|(?<!\w)'[^']*'(?!\w)""")
+
+
+def _sound_label(match: re.Match) -> str:
+    tag = match[0]
+    return " " if tag[0] in "♪♫" or _SOUND.fullmatch(tag[1:-1].strip()) else tag
 
 
 def clean_transcript(text: str) -> str:
-    """The spoken words only; "" when the transcript holds nothing but noise tags."""
-    words = _TAGS.sub(" ", text or "")
-    if not any(unicodedata.category(ch)[0] in "LN" for ch in words):
+    """Keep qualifiers and literal dictation. Ignore recordings made only of noise tags."""
+    if not text or not any(ch.isalnum() for ch in _TAGS.sub(" ", text)):
         return ""
-    return " ".join(words.split())
+    pieces = []
+    start = 0
+    for quoted in _QUOTED.finditer(text):
+        pieces.append(_TAGS.sub(_sound_label, text[start : quoted.start()]))
+        pieces.append(quoted[0])
+        start = quoted.end()
+    pieces.append(_TAGS.sub(_sound_label, text[start:]))
+    return " ".join("".join(pieces).split())
 
 
 def _norm(text: str) -> str:
