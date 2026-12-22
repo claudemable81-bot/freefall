@@ -187,3 +187,15 @@ def test_a_busy_screen_counts_frames_and_skips_uploads_the_table_answers(bench, 
     assert r["planner_frames"] >= 1 and r["model_frames"] == r["planner_frames"] + r["decider_frames"]
     assert r["replans_skipped"] >= 1, r
     assert FakeProvider.stream is stream and FakeDecider.decide is decide
+
+
+def test_find_bar_opens_in_both_pixels_and_accessibility_table(bench):
+    fixture = bench.BenchFixture()
+    before, elements = fixture.render(), fixture.elements()
+    assert fixture.apply("press cmd+f")
+    shown = fixture.render()
+    assert shown != before
+    assert fixture.elements()[:-1] == elements
+    assert fixture.elements()[-1]["id"] == "find-field"
+    assert not fixture.apply("press cmd+f")
+    assert fixture.render() == shown

@@ -109,6 +109,7 @@ def count_model_frames():
 
 FIELD = (40, 120, 652, 168)
 BUTTON = (668, 120, 800, 168)
+FIND_FIELD = (552, 24, 832, 66)
 
 
 def pct(xs: list[float], q: float) -> float | None:
@@ -180,6 +181,11 @@ class BenchFixture:
         d.rectangle(BUTTON, fill=(60, 120, 255))
         d.text((BUTTON[0] + 40, BUTTON[1] + 16), "Search", fill=(255, 255, 255))
         d.text((40, 220), self.result, fill=(0, 0, 0))
+        if self.find_open:
+            # The production settle check observes pixels, not the fixture's
+            # internal flag. Show the same field the AX table reports.
+            d.rectangle(FIND_FIELD, fill=(255, 255, 255), outline=(60, 120, 255), width=2)
+            d.text((FIND_FIELD[0] + 12, FIND_FIELD[1] + 14), "Find on page", fill=(90, 90, 90))
         if self.scrolled:  # the page moved: the brain checks a scroll on the next frame
             d.text((40, 260), f"Scrolled {self.scrolled}", fill=(0, 0, 0))
         if self.busy:  # a live banner (a video, a ticker): pixels change, the accessibility table does not
@@ -196,7 +202,7 @@ class BenchFixture:
         def box(r):
             return dict(x=r[0], y=r[1], w=r[2] - r[0], h=r[3] - r[1])
 
-        return [
+        elements = [
             dict(
                 n=1,
                 role="AXTextField",
@@ -208,6 +214,12 @@ class BenchFixture:
             dict(n=2, role="AXButton", title="Search", id="search-button", **box(BUTTON)),
             dict(n=3, role="AXStaticText", value=self.result, id="result-label", **box((40, 220, 400, 236))),
         ]
+
+        if self.find_open:
+            elements.append(
+                dict(n=4, role="AXTextField", placeholder="Find on page", id="find-field", **box(FIND_FIELD))
+            )
+        return elements
 
     def search(self) -> None:
         self.result = f"Results for {self.query}" if self.query else "Type something first"
@@ -434,10 +446,14 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             last_table[:] = [f"e{frame_seq}", els]
             await event("ax.elements", table=last_table[0], frame_seq=frame_seq, frame=[W, H], elements=els)
 
+        find_shown = False
+
         async def frame(changed):
-            nonlocal seq
+            nonlocal seq, find_shown
             seq += 1
+            showing_find = fx.find_open
             await ws.send(HEADER.pack(1, time.monotonic() - t0, seq) + fx.render())
+            find_shown = showing_find
             await event("media.frame.meta", seq=seq, width=W, height=H, display=1, scale=2.0, changed_rect=changed)
             spawn(send_table(seq))
 
@@ -581,7 +597,7 @@ async def one_run(port: int, sc: Scenario, pcm: bytes, speech_end_s: float, args
             "search": fx.result == "Results for Jev",
             "answer": any("No search yet" in s for s in said),
             "scroll": fx.scrolled > 0,
-            "find": fx.find_open,
+            "find": fx.find_open and find_shown,
             "click": fx.result != "No search yet",
         }[sc.expect]
     )
