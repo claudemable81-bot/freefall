@@ -488,6 +488,8 @@ circle X Y R        arrow X1 Y1 X2 Y2   highlight X Y W H    clear   (ink on the
 | open mailto:hello@example.com?subject=Hello%20there | Start a draft in the default mail app. Only `subject` and `body` are supported. Private mode refuses mail drafts. |
 | again, a little more | repeats the last scroll (or half of it) within 15 seconds |
 
+To redirect a planner task you started, say or type “Actually, choose the blue one” or “Instead, sort by date.” Freefall stops the old plan, waits for a fresh screen, and gives the planner your correction with the earlier instructions. Earlier approvals do not carry over. Already completed actions stay in place. This works for user-started planner tasks, excluding routine and history replays, Live sessions and instant commands.
+
 On Mac, if you release the talk shortcut again while the first request is still being transcribed, the second spoken request replaces the first. A spoken Stop from either recording takes priority. Freefall can process two recordings at once. Press Escape twice to stop immediately without waiting for speech recognition.
 
 While Freefall checks whether a scroll moved the screen, you can ask for one more scroll or say “a little more.” Freefall waits for visible movement and checks that the app and display still match. The follow-up expires after one second. Stop cancels it. A click always uses the pointer from its own request.

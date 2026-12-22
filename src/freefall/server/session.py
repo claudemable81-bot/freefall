@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -144,6 +145,11 @@ def _transcription_error(spec: str, exc: Exception) -> str:
         "no server answered": "Cannot reach the speech service.",
         "network error": "Speech service connection failed.",
     }.get(reason, "Transcription failed. Try typing.")
+
+
+# Only explicit user corrections may interrupt an active plan. In
+# particular, an unrelated request or text being dictated is not consent.
+_CORRECTION = re.compile(r"^\s*(?:actually|instead|correction|change of plan|no[, ]+i meant)[,.:!\s]+(?=\S)", re.I)
 
 
 class NoModel:
@@ -289,6 +295,9 @@ class Session:
         self.acting = False
         self.acting_owner = None
         self.current = None
+        self._stop_generation = 0
+        self._editable_task = None
+        self._prior_requests = ()
         self.stopping = False
         self.stopped = set()
         # Tasks whose last run ended on a question to the user (public #1164):
@@ -1152,14 +1161,42 @@ class Session:
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
+        direct = user and key is None and provider is None and mode is None and decider is None
+        previous_requests = ()
+        if (
+            direct
+            and self.current is not None
+            and self.current == self._editable_task
+            and self.job is not None
+            and not self.job.done()
+            and self.live is None
+            and not self.stopping
+            and not self.guard_tripped()
+            and (correction := _CORRECTION.match(text))
+            and not routines.match(self.routines, text)
+        ):
+            # A new turn needs its own safety decisions. Retire the old
+            # stream and confirmations, clear client previews, then require a
+            # frame captured after cancellation before consulting the planner.
+            prior = self.tasks.get(self.current).title
+            previous_requests = (*self._prior_requests, prior)
+            generation = self._stop_generation
+            old_mode = self.mode
+            await self.stop()
+            if (
+                self._stop_generation != generation + 1
+                or self.mode != old_mode
+                or self.guard_tripped()
+                or self.stopping
+                or is_stop(text[correction.end() :])
+            ):
+                return {"state": "stopped"}
+            if sum(map(len, previous_requests)) > 16000:
+                raise ValueError("Previous plan stopped. Please restate the complete request.")
         # Never wait inside receive(): the next frame, acknowledgement or
         # Stop arrives over this same connection.
         if (
-            user
-            and key is None
-            and provider is None
-            and mode is None
-            and decider is None
+            direct
             and self._checking_scroll is not None
             and self._next_scroll is None
             and not self.stopping
@@ -1185,7 +1222,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if not previous_requests and routine is None and key is None and provider is None:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1215,7 +1252,19 @@ class Session:
         self.stopped.discard(t.id)
         self.asked.discard(t.id)
         self.current = t.id
-        if not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
+        self._editable_task = t.id if direct and routine is None else None
+        self._prior_requests = previous_requests
+        if previous_requests:
+            context = (
+                "The user interrupted an earlier request. The current task corrects it. "
+                "Follow the latest instruction, preserve compatible constraints, and check the fresh screen. "
+                "Do not repeat completed actions or assume a pending action succeeded. "
+                "Previous approvals do not carry over. Ask if ambiguous. Earlier requests in order: "
+                + json.dumps(self._prior_requests, ensure_ascii=False)
+            )
+            b.hints.append(context)
+            b.private_hints.append(context)
+        elif not routine and user and self.private_capture and "routines" in self.capabilities and not b.cfg.guide:
             b.recording = Recording(t.title, self.target_app)
         self.job = asyncio.create_task(self.plan(b, t, routine))
         return self.describe(t)
@@ -1321,6 +1370,9 @@ class Session:
                             result = await b.run(routine.request)
                 finally:
                     self.planning = None
+                    if self._editable_task == t.id:
+                        self._editable_task = None
+                        self._prior_requests = ()
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
                 self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
@@ -1775,6 +1827,9 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
+        self._stop_generation += 1
+        self._editable_task = None
+        self._prior_requests = ()
         self.stopping = True
         try:
             cancelled = []
