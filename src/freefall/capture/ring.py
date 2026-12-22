@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from collections import deque
+from collections.abc import Callable
 
 from ..types import Frame
 
@@ -111,7 +112,9 @@ class FrameRing:
     async def wait_first(self, timeout: float = 5.0) -> Frame | None:
         return await self.wait_for(lambda f: True, timeout)
 
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None:
+    async def wait_change_after(
+        self, t: float, timeout: float, client_t: float | None = None, *, accept: Callable[[Frame], bool] | None = None
+    ) -> Frame | None:
         """First frame marked changed that shows the screen after an action.
 
         `t` is session time (for a client, when its acknowledgement arrived).
@@ -137,7 +140,15 @@ class FrameRing:
         def shows(f: Frame) -> bool:
             if not (f.changed and shows_after(f, t, client_t)):
                 return False
-            if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+            # A scroll also needs the change rectangle sent after the JPEG.
+            # Treat legacy clients without it as before after the same grace.
+            if accept is not None and not accept(f):
+                return False
+            if (
+                (client_t is None and (accept is None or "client_ts" not in f.meta))
+                or "captured" in f.meta
+                or f.meta.get("meta_received")
+            ):
                 return True
             now = loop.time()
             end = seen.setdefault(id(f), now) + META_GRACE_S

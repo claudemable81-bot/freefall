@@ -359,7 +359,9 @@ class FrameSource(Protocol):
     def latest(self, n: int = 1) -> list[Frame]: ...
     def newest(self) -> Frame | None: ...
     async def wait_first(self, timeout: float = 5) -> Frame | None: ...
-    async def wait_change_after(self, t: float, timeout: float, client_t: float | None = None) -> Frame | None: ...
+    async def wait_change_after(
+        self, t: float, timeout: float, client_t: float | None = None, *, accept: Callable[[Frame], bool] | None = None
+    ) -> Frame | None: ...
     async def wait_for(self, predicate, timeout: float, poll: float | None = None) -> Frame | None: ...
 
 
@@ -2182,24 +2184,75 @@ class Brain:
             self._last_mutating_cmd = None
         return no_change
 
-    async def screen_moved(self) -> bool | None:
+    def _scroll_evidence(self, base: Frame) -> Callable[[Frame], bool]:
+        """Reject heartbeats, other surfaces and recurring off-target animation.
+
+        Only classify a small rectangle as animation if it changed twice
+        before input, recently and away from the requested scroll point.
+        A larger change from page content can still settle the same wait.
+        """
+        seq = self._seq_at_mutation
+        cmd = self._last_mutating_cmd
+        assert seq is not None and cmd is not None
+        x, y = cmd.args["x"], cmd.args["y"]
+
+        def same_view(f: Frame) -> bool:
+            return (f.width, f.height, f.meta.get("display"), f.meta.get("region")) == (
+                base.width,
+                base.height,
+                base.meta.get("display"),
+                base.meta.get("region"),
+            )
+
+        seen = set()
+        animated = set()
+        for f in self.ring.latest(8):
+            if not f.changed or f.seq > seq or f.t < base.t - 2 or not same_view(f):
+                continue
+            rect = f.meta.get("changed_rect")
+            if not isinstance(rect, list) or len(rect) != 4 or not all(type(v) is int for v in rect):
+                continue
+            left, top, w, h = rect
+            if w <= 0 or h <= 0 or 3 * w * h > f.width * f.height:
+                continue
+            if left <= x < left + w and top <= y < top + h:
+                continue
+            key = tuple(rect)
+            if key in seen:
+                animated.add(key)
+            seen.add(key)
+
+        def matches(f: Frame) -> bool:
+            if f.seq <= seq or not same_view(f):
+                return False
+            rect = f.meta.get("changed_rect")
+            if rect is None:
+                return True  # old clients send only pixels
+            if not isinstance(rect, list) or len(rect) != 4 or not all(type(v) is int for v in rect):
+                return False  # includes [] (unchanged heartbeat)
+            return rect[2] > 0 and rect[3] > 0 and tuple(rect) not in animated
+
+        return matches
+
+    async def screen_moved(self, base: Frame) -> bool | None:
         """After the last action line that ran: True when a changed frame
         shows it (or one was counted since), False when newer frames came and
         none changed, None when no newer frame came at all (cannot tell).
         Waits at most app_response_timeout_s. Used where nothing else checks
         the screen afterwards: an instant scroll (public benchmark, "scroll
         down" reported done while the page stayed still)."""
-        if self._last_dispatch_t is None or self._seq_at_mutation is None:
+        if self._last_dispatch_t is None or self._seq_at_mutation is None or self._last_mutating_cmd is None:
             return None
+        accept = self._scroll_evidence(base)
         changed = await self.ring.wait_change_after(
-            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t
+            self._last_dispatch_t, self.cfg.app_response_timeout_s, client_t=self._last_dispatch_client_t, accept=accept
         )
-        if changed is not None or self._moved_since_mutation(self._last_posted_client_t):
+        if changed is not None or self._moved_since_mutation(self._last_posted_client_t, accept):
             return True
         newest = self.ring.newest()
         return False if newest is not None and newest.seq > self._seq_at_mutation else None
 
-    def _moved_since_mutation(self, client_t: float | None) -> bool:
+    def _moved_since_mutation(self, client_t: float | None, accept: Callable[[Frame], bool] | None = None) -> bool:
         """The ring counted a changed frame since the last click or Return.
         Counted, not timed: a coarse clock (Windows) can stamp the frame that
         shows the change with the input's own time, and a client's frame can
@@ -2213,12 +2266,16 @@ class Brain:
         changes = getattr(self.ring, "changes", 0)
         if c0 is None or changes <= c0:
             return False
-        if client_t is None or self._seq_at_mutation is None:
+        if self._seq_at_mutation is None or (client_t is None and accept is None):
             return True
         new = [f for f in self.ring.latest(1 << 16) if f.changed and f.seq > self._seq_at_mutation]
-        if len(new) < changes - c0:
+        if accept is None and len(new) < changes - c0:
             return True  # some fell out of the ring: their capture time is unknown
         for f in new:
+            if accept is not None and not accept(f):
+                continue
+            if client_t is None:
+                return True
             cap = f.meta.get("captured")
             if not isinstance(cap, (int, float)) or isinstance(cap, bool) or cap >= client_t:
                 return True

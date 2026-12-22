@@ -1522,7 +1522,7 @@ class Session:
                 if ran and intent.kind in ("scroll", "repeat") and not b.cfg.dry_run:
                     self._checking_scroll = context
                     try:
-                        moved = await b.screen_moved()
+                        moved = await b.screen_moved(frame)
                         pending = self._next_scroll
                     finally:
                         self._checking_scroll = self._next_scroll = None
