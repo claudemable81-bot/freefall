@@ -138,6 +138,14 @@ public final class ClientSession {
             (planning || busy || !executor.held.isEmpty)
     }
     var capturer: ScreenCapturer?
+    private var needsResumeFrame = false
+
+    private func refreshIfResuming() {
+        guard needsResumeFrame, !stopped, mayTalk else { return }
+        needsResumeFrame = false
+        capturer?.requestRefresh(after: clock.now(), resume: true)
+    }
+
     var tap: UserInputTap?
     var history: FrameHistory
     var frames: [UInt32: Mapping] = [:]
@@ -511,6 +519,7 @@ public final class ClientSession {
     public func sendText(_ text: String, replay: Bool = false) {
         if releaseID != nil { discardFallback() }
         resumeInput()
+        refreshIfResuming()
         send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
     }
 
@@ -591,6 +600,7 @@ public final class ClientSession {
             overlay?.model.say(SpeechFallback.notice)
         }
         resumeInput()
+        refreshIfResuming()
         send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
     }
 
@@ -611,6 +621,7 @@ public final class ClientSession {
         let end = Envelope(type: EventType.inputAudioEnd, session: sessionID, ts: clock.now(), data: data)
         releaseID = end.id
         connection.send(end)
+        refreshIfResuming()
     }
 
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
@@ -928,7 +939,13 @@ public final class ClientSession {
                 // The first response can take seconds. A confirmation
                 // is waiting for the user to click or type.
                 planning = l.label == "Thinking" || l.label == "Working"
-                if l.label == "Paused" { discardFallback() }
+                if l.label == "Paused" {
+                    discardFallback()
+                    needsResumeFrame = true
+                    capturer?.cancelRefresh()
+                } else if planning {
+                    refreshIfResuming()
+                }
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
                     halt(nack: nil)
@@ -1354,6 +1371,12 @@ public final class ClientSession {
         busy = !queue.isEmpty
         lastRanCmd = cmd.cmd_id
         send(EventType.commandResults, CommandResults(results: [commandResult(cmd, out)]))
+        if out.ok, !stopped, let posted = out.postedAt, cmd.mode != InputMode.dryRun.rawValue,
+           config.mode == .drive || config.mode == .background,
+           let command = CommandParser.parse(cmd.line)?.command,
+           command.isMutating, command.verb != "hold", command.verb != "copy" {
+            capturer?.requestRefresh(after: posted)
+        }
         // The local note may name another app: log and show it, never send it.
         // While the model may see Freefall the pill can land in a frame, so
         // it then shows the error without the name.
@@ -1388,6 +1411,7 @@ public final class ClientSession {
     /// Cancel pending work, release held input, tell the brain.
     func halt(nack scope: NackScope?) {
         if scope == .escape || stopped { discardFallback() }
+        if scope != nil || stopped { capturer?.cancelRefresh() }
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop

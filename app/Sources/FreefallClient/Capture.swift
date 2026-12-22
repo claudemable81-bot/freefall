@@ -370,6 +370,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             self.queue.async {
                 if error == nil {
                     self.display = next
+                    self.filterGeneration &+= 1  // a same-size crop may now cover different pixels
                     self.regionSince = applied
                     self.gate.reset()
                 }
@@ -536,6 +537,47 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// When the stream last called back (session clock).
     var lastCallback: Double = -1
     var snapshotPending = false
+    private var refreshTicket = 0
+    private var waitingRefresh: (() -> Void)?
+    private var lastSentCapture: Double = -1
+    private var snapshotFloor: Double = -1
+
+    /// After input, let the app draw first. Coalesce bursts of commands and
+    /// skip the snapshot when the stream has already delivered the response.
+    /// On resume the brain needs a fresh frame even for an unchanged screen.
+    func requestRefresh(after posted: Double, resume: Bool = false) {
+        queue.async { [weak self] in
+            guard let self, !self.stopped else { return }
+            self.refreshTicket &+= 1
+            let ticket = self.refreshTicket
+            let generation = self.filterGeneration
+            let delay = resume ? 0 : max(0, 0.075 - (self.clock.now() - posted))
+            self.queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.refresh(ticket, generation: generation, after: posted, resume: resume)
+            }
+        }
+    }
+
+    private func refresh(_ ticket: Int, generation: Int, after posted: Double, resume: Bool) {
+        guard ticket == refreshTicket, generation == filterGeneration, lastSentCapture <= posted, !stopped else { return }
+        if snapshotPending {
+            // A watchdog snapshot or an earlier action is in flight. Keep
+            // only the newest request and check the stream again on return.
+            waitingRefresh = { [weak self] in
+                self?.refresh(ticket, generation: generation, after: posted, resume: resume)
+            }
+        } else {
+            takeSnapshot(refresh: ticket, force: resume)
+        }
+    }
+
+    func cancelRefresh() {
+        queue.async { [weak self] in
+            self?.refreshTicket &+= 1
+            self?.waitingRefresh = nil
+        }
+    }
+
     var watchdog: DispatchSourceTimer?
     /// The stream's current content filter, for `snapshot`.
     var snapshotFilter: SCContentFilter?
@@ -557,17 +599,35 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped, !snapshotPending, !regionPending else { return }
         let asked = clock.now()
         guard asked - lastCallback >= options.heartbeat, asked - lastSent >= options.heartbeat else { return }
+        takeSnapshot()
+    }
+
+    private func takeSnapshot(refresh: Int? = nil, force: Bool = false) {
+        guard !stopped, !snapshotPending, !regionPending, movingTo == nil else { return }
+        let asked = clock.now()
         snapshotPending = true
         let generation = filterGeneration
         snapshot(configuration(for: display)) { [weak self] pb in
             guard let self else { return }
             self.queue.async {
                 self.snapshotPending = false
+                defer {
+                    let next = self.waitingRefresh
+                    self.waitingRefresh = nil
+                    next?()
+                }
                 // A stream callback since speaks for the screen itself; a
                 // filter change since (display move) makes the picture stale.
-                guard let pb, !self.stopped, self.lastCallback < asked, self.filterGeneration == generation else { return }
-                // The pixels were taken after `asked`: that is the earliest they can date from.
-                self.process(pb, status: nil, displayTime: nil, captured: asked)
+                guard let pb, !self.stopped, self.filterGeneration == generation,
+                      !self.regionPending, self.movingTo == nil else { return }
+                if let refresh {
+                    guard refresh == self.refreshTicket, self.lastSent < asked else { return }
+                } else if self.lastCallback >= asked { return }
+                // Only newly captured pixels can satisfy a resume. The same
+                // geometry, masking, process binding and hold checks still run.
+                let before = self.framesSent
+                self.process(pb, status: nil, displayTime: nil, captured: asked, force: force)
+                if self.framesSent != before { self.snapshotFloor = asked }
             }
         }
     }
@@ -582,7 +642,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
     /// a complete frame.
-    func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?) {
+    func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?, force: Bool = false) {
+        // A buffered stream frame captured before the snapshot must not
+        // roll the picture back or appear to be a second screen change.
+        if let captured, captured < snapshotFloor, status == .complete || status == nil { return }
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime) else { return }
@@ -601,7 +664,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         CVPixelBufferUnlockBaseAddress(pb, .readOnly)
         guard let grid else { return }
         let changed = gate.feed(grid, width: w, height: h)
-        if changed != nil || clock.now() - lastSent >= options.heartbeat {
+        if force || changed != nil || clock.now() - lastSent >= options.heartbeat {
             // An empty rect marks a heartbeat: same picture, nothing to re-check.
             emit(pb, width: w, height: h, changed: changed ?? [], area: area, captured: captured)
         }
@@ -702,6 +765,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         seq &+= 1
         let ts = clock.now()
         lastSent = ts
+        lastSentCapture = captured ?? -1
         framesSent += 1
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured))
