@@ -701,3 +701,10 @@ def test_followup_waits_for_verified_scroll_and_same_app(monkeypatch, outcome):
             assert not s.stopped
 
     asyncio.run(run())
+
+
+def test_canary_find_bar_homophone():
+    phrase = "Open the fine bar."
+    assert instant.match(phrase, app="Safari") == instant.match("find", app="Safari")
+    assert instant.match(phrase, app="Mail") is None
+    assert instant.match('type "fine bar"', app="Safari").kind == "type"

@@ -208,3 +208,20 @@ def test_the_catalog_is_pinned_and_each_spec_makes_a_recognizer():
 def test_language_follows_the_user(monkeypatch):
     monkeypatch.setenv("FREEFALL_SPEECH_LANGUAGE", "fr-FR")
     assert local_speech.language(("en", "de", "es", "fr")) == "fr"
+
+
+def test_canary_accepts_complete_revisions_only(tmp_path, monkeypatch):
+    monkeypatch.setenv("FREEFALL_MODELS_DIR", str(tmp_path))
+    spec = "canary:180m-flash"
+    folder = local_speech.model_dir(spec)
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, (_, size, _) in local_speech.MODELS[spec].files.items():
+        with (folder / name).open("wb") as stream:
+            stream.truncate(size)
+    assert local_speech.installed(spec)
+    os.truncate(folder / "decoder-model.mix.onnx", 85218444)
+    assert not local_speech.installed(spec)
+    os.truncate(folder / "encoder-model.mix.onnx", 497039619)
+    assert local_speech.installed(spec)
+    (folder / "vocab.txt").unlink()
+    assert not local_speech.installed(spec)
