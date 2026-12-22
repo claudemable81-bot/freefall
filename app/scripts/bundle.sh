@@ -99,9 +99,9 @@ sign() {
 }
 
 echo "==> swift build -c $CONFIG (FreefallApp, FixtureApp, freefall-client)"
-swift build -c "$CONFIG" --product FreefallApp
-swift build -c "$CONFIG" --product FixtureApp
-swift build -c "$CONFIG" --product freefall-client
+swift build -c "$CONFIG" -debug-info-format none --product FreefallApp
+swift build -c "$CONFIG" -debug-info-format none --product FixtureApp
+swift build -c "$CONFIG" -debug-info-format none --product freefall-client
 BIN="$(swift build -c "$CONFIG" --show-bin-path)"
 
 make_app() {

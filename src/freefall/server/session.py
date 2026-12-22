@@ -1,6 +1,7 @@
 """One app, one task store and at most one acting turn at a time."""
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -351,6 +352,7 @@ class Session:
         # neither that gap nor a later command can reuse a pre-hold frame.
         self._frame_hold: tuple[str, float] | None = None
         self._frame_generation = 0
+        self._observation = None
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
@@ -1882,6 +1884,24 @@ class Session:
                     await self.warming
             await self.stop(False)
 
+    def _view_key(self, frame):
+        """Bind one agent action to the pixels and input context it actually saw."""
+        if frame is None or self.frame_hold(frame) is not None or self.guard_tripped():
+            return None
+        return (
+            hashlib.sha256(frame.jpeg).digest(),
+            frame.width,
+            frame.height,
+            frame.display,
+            tuple(frame.meta.get(k) for k in ("display", "region", "scale")),
+            self._frame_generation,
+            self._stop_generation,
+            self.mode,
+            self.target_app,
+            self.state.get("frontmost_app"),
+            self.sent_cmd_id,
+        )
+
     async def call(self, op, **args):
         if self.local and op == "run_task":
             self.validate_mode(args.get("mode") or self.mode)
@@ -1907,12 +1927,27 @@ class Session:
             # MCP: the newest frame may be stale, so nothing is shown, judged or acted on.
             raise ValueError(self.held_message())
         match op:
+            case "connection":
+                return dict(
+                    connected=not self.local,
+                    mode=self.mode,
+                    available_modes=sorted(m for m in self.modes if m != "drive" or self.consent),
+                    busy=self.turn_busy(),
+                    frame_available=self.frame_hold() is None
+                    and not self.guard_tripped()
+                    and self.ring.newest() is not None,
+                )
             case "observe":
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 await self.fresh()
                 f = self.ring.newest()
+                observation_id = uuid.uuid4().hex
+                self._observation = (observation_id, self._view_key(f))
                 return dict(
+                    observation_id=observation_id,
+                    width=f.width,
+                    height=f.height,
                     jpeg=f.b64(),
                     seq=f.seq,
                     label=self.status,
@@ -1957,7 +1992,24 @@ class Session:
 
                 async def act():
                     await self.fresh()
-                    return await self.brain().raw(args["lines"])
+                    token = args.get("observation_id")
+                    if token is None:
+                        return await self.brain().raw(args["lines"])
+                    if len(args["lines"]) != 1:
+                        raise ValueError("Use one command per observation, then observe the result.")
+                    if self._observation is None or token != self._observation[0]:
+                        raise ValueError("Unknown or superseded observation. Call freefall_observe again.")
+                    _, expected = self._observation
+                    self._observation = None
+
+                    def check_view():
+                        if expected is None or expected != self._view_key(self.ring.newest()):
+                            raise ValueError("Screen or input context changed. Call freefall_observe again.")
+
+                    check_view()
+                    brain = self.brain()
+                    brain.executor.check_view = check_view
+                    return await brain.raw(args["lines"])
 
                 self.job = asyncio.create_task(act())
                 try:

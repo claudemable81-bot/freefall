@@ -106,6 +106,12 @@ class Bridge:
             if "value" in response:
                 await self.close()
                 return response["value"]
+        # An MCP connection is not proof that the Mac client is attached.
+        # A health probe must never start screen capture or a fallback session.
+        if op == "connection":
+            return {"connected": False, "mode": None, "frame_available": False, "available_modes": []}
+        if os.getenv("FREEFALL_MCP_REQUIRE_APP") == "1":
+            raise ValueError("No Freefall client connected. Open Freefall and connect it before retrying.")
         if not self.local:
             self.local = Session(load_config())
         return await self.local.call(op, **args)
@@ -133,8 +139,14 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
     )
 
     @m.tool()
+    async def freefall_connection() -> dict:
+        """Check connection, mode, busy state and frame availability without requesting a screenshot.
+        A connected client may still be in dry-run. Only the user can enable Drive in the app."""
+        return await bridge.call("connection")
+
+    @m.tool()
     async def freefall_observe():
-        """Return the latest JPEG, frame sequence, mode, label and task states."""
+        """Return a JPEG, dimensions, mode, tasks and a one-use observation_id for freefall_act."""
         data = await bridge.call("observe")
         jpeg = data.pop("jpeg")
         return [
@@ -171,8 +183,12 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         return await bridge.call("tasks")
 
     @m.tool()
-    async def freefall_act(lines: list[str]) -> list[str]:
-        """Run validated command lines in order through safety in the current mode. Coordinates are JPEG pixels."""
+    async def freefall_act(lines: list[str], observation_id: str | None = None) -> list[str]:
+        """Act through safety in the current mode. Use the latest observation_id and one command
+        for screen-dependent actions, e.g. ["click 120 80"]. Coordinates are JPEG pixels.
+        If the view changed, observe again. Without an id, accepts a batch in the current view."""
+        if observation_id is not None:
+            return await bridge.call("act", lines=lines, observation_id=observation_id)
         return await bridge.call("act", lines=lines)
 
     @m.tool()

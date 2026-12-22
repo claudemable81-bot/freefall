@@ -7,14 +7,14 @@
 </h1>
 
 <p align="center">
-  <a href="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml"><img src="https://github.com/walidboulanouar/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/claudemable81-bot/freefall/actions/workflows/ci.yml"><img src="https://github.com/claudemable81-bot/freefall/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/macOS-14%2B-black?logo=apple" alt="macOS 14 or later">
   <img src="https://img.shields.io/badge/Windows-preview-0078D4" alt="Windows preview">
   <img src="https://img.shields.io/badge/Linux-preview-555555" alt="Linux preview">
 </p>
 
-<p align="center"><b>The #1 open-source alternative to OpenAI Skydive. Talk, it clicks.</b></p>
+<p align="center"><b>Use your Mac by voice or through Claude Code.</b></p>
 
 <p align="center">
   <img src="assets/freefall-hook-talk-small.gif" alt="Freefall in motion: you say what you want, and the Freefall companion flies to the right spot on screen and does it." width="420">
@@ -24,11 +24,22 @@ Freefall is a voice and screen agent for Mac, Windows and Linux (Windows and Lin
 
 ## Install
 
-Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or later on Apple silicon; Intel Macs are not supported ([see below](#intel-mac)). Windows and Linux are in preview: a Windows MSI (not signed yet) and a Linux AppImage are on the [releases page](https://github.com/walidboulanouar/freefall/releases/latest).
+### Install with Claude Code on macOS
 
-<p>
-  <a href="https://github.com/walidboulanouar/freefall/releases/latest/download/Freefall-macOS.dmg"><img src="https://img.shields.io/badge/Download-Freefall%20for%20macOS-black?style=for-the-badge&logo=apple" alt="Download Freefall for macOS (DMG)"></a>
-</p>
+Give Claude Code this repository URL and ask it to install and connect Freefall for the current project. [CLAUDE.md](CLAUDE.md) contains the agent instructions. This fork builds from source on Apple Silicon with macOS 14+, Swift 6 Command Line Tools, Python 3.11+ or uv, and Claude Code on PATH.
+
+Run these commands **from the project where Claude should have access**. Keep the checkout in place after setup.
+
+```sh
+git clone https://github.com/claudemable81-bot/freefall.git freefall-mac
+./freefall-mac/scripts/setup-claude.sh
+```
+
+The script builds the Mac client, checks the MCP tools, registers the exact local checkout for this project and opens Freefall. It uses the source build's stable signing identity. The default build may create a local signing keychain. No Claude account credentials are copied. For an existing build, run `scripts/setup-claude.sh --connect-only` by path from the intended project. Use `--no-open` to build and register without launching.
+
+Reconnect Freefall in Claude Code with `/mcp` or restart Claude Code. Ask it to call `freefall_connection` first. A connected MCP process alone does not mean the Mac is ready. The Claude launcher refuses screen requests and actions while the Mac client is disconnected. Remove the registration from the same project with `claude mcp remove freefall -s local`.
+
+To run Freefall without Claude Code, use `make app && make open` inside the checkout. For other platforms see the [upstream releases](https://github.com/walidboulanouar/freefall/releases/latest), which do not include the fork's changes.
 
 <p align="center">
   <sub>Special thanks to</sub><br>
@@ -42,42 +53,7 @@ Version 0.3.0 (17 Dec 2026) ships for Mac, Windows and Linux. Mac: macOS 14 or l
   <a href="https://github.com/loootai/looot">Star looot on GitHub</a>
 </p>
 
-One line in Terminal (checks the SHA-256 before it installs anything, no sudo):
-
-```bash
-curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh
-```
-
-Homebrew is not published yet. Use the one-line installer or the DMG above.
-
-From source (needs the Command Line Tools, `xcode-select --install`, no Xcode, and Python 3.11+ or [uv](https://docs.astral.sh/uv/)):
-
-```bash
-git clone https://github.com/walidboulanouar/freefall && cd freefall
-make app                      # Python brain in .venv + Freefall.app, one command
-open app/build/Freefall.app
-```
-
-**First open of the DMG.** Freefall is not signed with an Apple Developer ID yet, so macOS blocks the first open:
-
-1. Drag Freefall to Applications and open it once. macOS says it cannot check it.
-2. Open System Settings > Privacy & Security and click **Open Anyway** (on macOS 14 you can instead right-click the app and choose **Open**).
-
-Once is enough. The one-line installer skips this step: it checks the download against the release's `SHA256SUMS` first and only then clears the quarantine flag on Freefall.app.
-
-The app starts its own brain. Before you pick anything, **See it work first** on the first page runs "scroll down" as a dry run: no model, no key, no permission; nothing is captured and nothing leaves your Mac. Onboarding then asks for three permissions, lets you pick a model and paste its key (saved in your login Keychain), tells you plainly what it will send and to whom (see [What leaves your computer](#what-leaves-your-computer)), then runs a **dry run**: Freefall plans steps on your real screen and shows where it would act, and clicks nothing. No key yet? Pick **Demo**, a scripted model that needs no key and no network.
-
-### Install with an AI agent
-
-You can ask an AI coding agent to install Freefall. The agent can download and build it; only you can grant macOS permissions, and they must go to **Freefall**, not to the agent's terminal or editor. A permission granted to Terminal, iTerm, Ghostty, Cursor or VS Code does nothing for Freefall.app.
-
-Steps for the agent:
-
-```bash
-curl -fsSL https://walidboulanouar.github.io/freefall/install.sh | sh      # checks the SHA-256, installs Freefall.app, opens it
-# or, from source:
-git clone https://github.com/walidboulanouar/freefall && cd freefall && make app && open app/build/Freefall.app
-```
+### Finish setup on your Mac
 
 Steps for you, in the Freefall window that opens:
 
@@ -95,7 +71,7 @@ make doctor                                                  # source checkout o
 
 The app writes `readiness.json` when it opens and on every request (permissions, whether the model key is saved, the talk shortcut; never a key or your text). In `make doctor`, the section **Freefall.app's own permissions** is the one that counts; the permissions at the top belong to the terminal and matter only for `freefall run` there. If a request does nothing, the answer card names the missing permission and where to turn it on.
 
-**Linux x86_64 preview.** The one-line installer puts the AppImage in `~/.local/bin/freefall`. Running it without arguments checks the connection and exits. For a downloaded AppImage, run `chmod +x Freefall-linux-x86_64.AppImage` and replace `freefall` below with `./Freefall-linux-x86_64.AppImage`.
+**Linux x86_64 preview.** The upstream AppImage checks the connection and exits when run without arguments. For a downloaded AppImage, run `chmod +x Freefall-linux-x86_64.AppImage` and replace `freefall` below with `./Freefall-linux-x86_64.AppImage`.
 
 To try the offline demo with a simulated screen, use two terminals. Start with no other Freefall brain running.
 
@@ -346,11 +322,7 @@ cd app && ./scripts/test.sh                # use this rather than plain `swift t
 
 `freefall mcp` serves MCP over stdio. For HTTP, set `FREEFALL_MCP_TOKEN` to a random secret generated with `openssl rand -hex 32`, start `freefall mcp --http 127.0.0.1:8766`, and send `Authorization: Bearer <token>` on every request to `http://127.0.0.1:8766/mcp`. Put your provider keys in the environment the server starts in. If a client cannot find `freefall`, use the full path from `command -v freefall`.
 
-Claude Code:
-
-```bash
-claude mcp add freefall -- freefall mcp
-```
+Claude Code users should follow the [source setup](#install-with-claude-code-on-macos) to bind the server to this checkout.
 
 Codex (`~/.codex/config.toml`):
 
@@ -370,16 +342,17 @@ Tools:
 
 | Tool | What it does |
 |---|---|
-| `freefall_observe` | Latest screen frame plus label, mode and tasks |
+| `freefall_connection` | Check client connection and available modes without taking a screenshot |
+| `freefall_observe` | Latest frame, pixel dimensions, mode, tasks and one-use observation ID |
 | `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
 | `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
-| `freefall_act` | Send command lines, validated and passed through the safety gate |
+| `freefall_act` | Send validated commands through safety. Pass `observation_id` with one command to reject a changed screen |
 | `freefall_decide` | Ask the decision model typed questions about the current frame |
 | `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
 | `freefall_stop` | Stop the planner and cancel pending commands |
 | `freefall_set_mode` | Switch between `dry-run`, `background`, `drive` and `guide` while idle |
 
-Run `freefall serve` with the app connected and the MCP server drives the app through the same brain. With no app connected, it captures the screen itself and runs in dry-run only.
+Freefall.app starts its own brain. Use one connected client. The generic `freefall mcp` command can capture locally in dry-run mode without a client. The Claude setup disables that fallback.
 
 ## Use any model
 
