@@ -225,3 +225,45 @@ def test_canary_accepts_complete_revisions_only(tmp_path, monkeypatch):
     assert local_speech.installed(spec)
     (folder / "vocab.txt").unlink()
     assert not local_speech.installed(spec)
+
+
+def test_cancelled_transcript_waiting_for_model_skips_inference(monkeypatch):
+    import threading
+
+    calls = []
+    entered = threading.Event()
+
+    class ReadyModel:
+        spec = SPEC
+
+        def transcribe(self, pcm, rate, language_hint):
+            calls.append(pcm)
+            return "scroll down"
+
+    class BusyLock:
+        def __init__(self):
+            self.lock = threading.Lock()
+
+        def __enter__(self):
+            entered.set()
+            self.lock.acquire()
+
+        def __exit__(self, *args):
+            self.lock.release()
+
+    lock = BusyLock()
+    monkeypatch.setattr(local_speech, "_lock", lock)
+    monkeypatch.setattr(local_speech, "_model", ReadyModel())
+
+    async def run():
+        stt = local_speech.LocalTranscription(SPEC)
+        with lock.lock:
+            stale = asyncio.create_task(stt.transcribe(b"stale", 24000))
+            assert await asyncio.to_thread(entered.wait, 2)
+            stale.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stale
+        assert await stt.transcribe(b"current", 24000) == "scroll down"
+
+    asyncio.run(run())
+    assert calls == [b"current"]

@@ -133,8 +133,14 @@ class EarlyTranscriber:
             if self._snap_len is not None and self._valid:
                 # They went on talking, maybe softly: the early transcript is
                 # incomplete.
-                self._valid = False
                 self.stats.discarded += 1
+                self._valid = False
+                # Keep the handle until cancellation finishes. A burst of
+                # buffered audio must not create overlapping replacement runs.
+                if self._task is not None and not self._task.done():
+                    self._task.cancel()
+                elif self._task is not None and not self._task.cancelled():
+                    self._task.exception()
         if (
             self._heard
             and self._silent * 1000 >= self.pause_ms * self.rate
@@ -158,6 +164,11 @@ class EarlyTranscriber:
 
         None also when the early run failed: the caller then transcribes the
         whole recording, which reports any error the usual way."""
+        # Release may fall between analysis windows. Check the tail before
+        # trusting a transcript from an earlier pause.
+        if self._valid and self._rest and self._level(self._rest) != "quiet":
+            self.stats.discarded += 1
+            self._valid = False
         task, valid = self._task, self._valid
         self._task, self._valid, self._snap_len = None, False, None
         if task is None:

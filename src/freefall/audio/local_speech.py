@@ -376,14 +376,22 @@ _model: Model | None = None
 _lock = threading.Lock()  # one load, and one utterance at a time
 
 
-def _run(spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "") -> str:
+def _run(
+    spec: str, pcm: bytes | None, rate: int = RATE, language_hint: str = "", cancelled: threading.Event | None = None
+) -> str:
     global _model
     with _lock:
+        # Cancelling asyncio.to_thread cannot stop a worker already waiting
+        # here. Skip stale work before switching models or running inference.
+        if cancelled is not None and cancelled.is_set():
+            return ""
         if _model is None or _model.spec != spec:
             if why := problem(spec):
                 raise LocalSpeechError(why)
             _model = None  # free the other one first
             _model = Model(spec)
+            if cancelled is not None and cancelled.is_set():
+                return ""
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
@@ -405,6 +413,11 @@ class LocalTranscription:
 
     async def transcribe(self, pcm: bytes, rate: int) -> str:
         t0 = time.perf_counter()
-        text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint)
+        cancelled = threading.Event()
+        try:
+            text = await asyncio.to_thread(_run, self.name, pcm, rate, self.language_hint, cancelled)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
         self.last_ms = (time.perf_counter() - t0) * 1000
         return text

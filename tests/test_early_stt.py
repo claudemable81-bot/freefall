@@ -226,7 +226,13 @@ def test_push_to_talk_that_continues_after_a_pause_is_transcribed_in_full(monkey
             s.cfg.stt_early = "on"
             seq = 1
             total = 0
-            for chunk in (voiced(500), quiet(300), voiced(400)):
+            for index, chunk in enumerate((voiced(500), quiet(300), voiced(400))):
+                if index == 2:
+                    # Exercise a run that actually started before the speaker
+                    # resumed. Buffered input may cancel one before it starts.
+                    async with asyncio.timeout(2):
+                        while not stt.calls:
+                            await asyncio.sleep(0.001)
                 total += len(chunk)
                 for i in range(0, len(chunk), 960):
                     await ws.send(HEADER.pack(2, 0, seq) + chunk[i : i + 960])
@@ -333,5 +339,29 @@ def test_a_dropped_recording_never_uses_its_early_transcript(monkeypatch):
             await send(ws, "input.audio.end")
             assert (await until(ws, "error"))["code"] == "audio_empty"
             assert not s.tasks.list()
+
+    asyncio.run(run())
+
+
+def test_release_checks_last_partial_window():
+    async def run():
+        early = EarlyTranscriber(CountingSTT(), RATE)
+        feed_all(early, voiced(600), quiet(300), voiced(20))
+        assert await early.take() is None
+        assert early.stats.discarded == 1
+
+    asyncio.run(run())
+
+
+def test_resuming_speech_releases_the_pending_transcriber():
+    async def run():
+        early = EarlyTranscriber(CountingSTT(delay=60), RATE)
+        feed_all(early, voiced(600), quiet(300))
+        await asyncio.sleep(0)
+        task = early._task
+        feed_all(early, voiced(90))
+        await asyncio.sleep(0)
+        assert task.cancelled()
+        assert await early.take() is None
 
     asyncio.run(run())
