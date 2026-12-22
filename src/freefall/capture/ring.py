@@ -113,9 +113,16 @@ class FrameRing:
         return await self.wait_for(lambda f: True, timeout)
 
     async def wait_change_after(
-        self, t: float, timeout: float, client_t: float | None = None, *, accept: Callable[[Frame], bool] | None = None
+        self,
+        t: float,
+        timeout: float,
+        client_t: float | None = None,
+        *,
+        accept: Callable[[Frame], bool] | None = None,
+        latest_only: bool = False,
     ) -> Frame | None:
-        """First frame marked changed that shows the screen after an action.
+        """First change after input, or the latest capture (including a heartbeat)
+        for a caller verifying the current view with latest_only.
 
         `t` is session time (for a client, when its acknowledgement arrived).
         With `client_t`, when the client posted the input on its own clock, a
@@ -138,14 +145,16 @@ class FrameRing:
             self.notify()
 
         def shows(f: Frame) -> bool:
-            if not (f.changed and shows_after(f, t, client_t)):
+            # wait_for evaluates this predicate with the ring lock held.
+            eligible = f is self._frames[-1] if latest_only else f.changed
+            if not (eligible and shows_after(f, t, client_t)):
                 return False
             # A scroll also needs the change rectangle sent after the JPEG.
             # Treat legacy clients without it as before after the same grace.
             if accept is not None and not accept(f):
                 return False
             if (
-                (client_t is None and (accept is None or "client_ts" not in f.meta))
+                (client_t is None and ((accept is None and not latest_only) or "client_ts" not in f.meta))
                 or "captured" in f.meta
                 or f.meta.get("meta_received")
             ):

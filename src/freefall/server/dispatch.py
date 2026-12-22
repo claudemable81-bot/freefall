@@ -355,6 +355,11 @@ class WireSink(Executor):
         client_t = (
             float(at) if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at) else None
         )
+        if cmd.verb in MUTATING and s.mode in ("background", "drive"):
+            # Verification must not see the before-image, even when an
+            # in-flight JPEG reaches the server after the acknowledgment.
+            s.observation_after = (acked, client_t)
+            s._observation = None
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         observed = reply.get("observed")
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:

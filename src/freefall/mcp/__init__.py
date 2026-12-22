@@ -144,15 +144,25 @@ def build(bridge=None, host="127.0.0.1", port=8766, *, http=False):
         A connected client may still be in dry-run. Only the user can enable Drive in the app."""
         return await bridge.call("connection")
 
+    def screen_result(data):
+        jpeg = data.pop("jpeg", None)
+        parts = [TextContent(type="text", text=json.dumps(data))]
+        if jpeg is not None:
+            parts.append(ImageContent(type="image", data=jpeg, mimeType="image/jpeg"))
+        return parts
+
     @m.tool()
     async def freefall_observe():
-        """Return a JPEG, dimensions, mode, tasks and a one-use observation_id for freefall_act."""
-        data = await bridge.call("observe")
-        jpeg = data.pop("jpeg")
-        return [
-            TextContent(type="text", text=json.dumps(data)),
-            ImageContent(type="image", data=jpeg, mimeType="image/jpeg"),
-        ]
+        """Return a JPEG, dimensions, mode, tasks and a one-use observation_id for freefall_step or freefall_act."""
+        return screen_result(await bridge.call("observe"))
+
+    @m.tool()
+    async def freefall_step(line: str, observation_id: str):
+        """Send one guarded command and return its outcome, next screenshot and fresh observation_id.
+        Use JPEG pixels. Examples include click 120 80, scroll 300 250 0 -4, press cmd+f, type "hello".
+        Inspect the action result and screen. If the screen is missing, observe again without repeating input.
+        Dry-run posts no real input."""
+        return screen_result(await bridge.call("step", lines=[line], observation_id=observation_id))
 
     @m.tool()
     async def freefall_run_task(

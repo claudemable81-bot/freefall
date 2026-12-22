@@ -147,3 +147,86 @@ def test_claude_stdio_through_control_socket_and_simulated_app():
 
     with socket_dir() as home:
         asyncio.run(run(home))
+
+
+@pytest.mark.parametrize("before_ack", [True, False])
+def test_observe_verifies_post_action_capture_even_if_pixels_are_unchanged(before_ack):
+    from test_server import ack, until
+    from test_settle_race import frame
+
+    async def run():
+        async with client("background", target_app="FixtureApp") as (ws, session):
+            await frame(ws, 20, 0.8, "white", captured=0.75)
+            await session.ring.wait_for(lambda f: f.seq == 20 and "captured" in f.meta, 1)
+            seen = await session.call("observe")
+            action = asyncio.create_task(
+                session.call("act", lines=["click 40 40"], observation_id=seen["observation_id"])
+            )
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            if before_ack:
+                await frame(ws, 21, 1.2, "white", captured=1.1)
+            await ack(ws, command)  # posted at 1.0
+            await action
+            check = asyncio.create_task(session.call("observe"))
+            if not before_ack:
+                await frame(ws, 21, 1.2, "blue", captured=0.95, meta_delay=0.01)
+                await asyncio.sleep(0.02)
+                assert not check.done()
+                await frame(ws, 22, 1.4, "blue", captured=1.3)
+            result = await asyncio.wait_for(check, 1)
+            assert result["seq"] == (21 if before_ack else 22)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_combined_step_preserves_outcome_when_screen_is_late(missing, monkeypatch):
+    from test_server import ack, until
+    from test_settle_race import frame
+
+    async def run():
+        async with client("background", target_app="FixtureApp") as (ws, session):
+            await frame(ws, 20, 0.8, "white", captured=0.75)
+            await session.ring.wait_for(lambda f: f.seq == 20 and "captured" in f.meta, 1)
+            observed = await session.call("observe")
+            token = observed["observation_id"]
+            if missing:
+
+                async def timeout(*args, **kwargs):
+                    return None
+
+                monkeypatch.setattr(session.ring, "wait_change_after", timeout)
+            async with create_connected_server_and_client_session(build(session)) as mcp:
+                args = {"line": "click 40 40", "observation_id": token}
+                pending = asyncio.create_task(mcp.call_tool("freefall_step", args))
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                await ack(ws, cmd)
+                if not missing:
+                    await frame(ws, 21, 1.5, "blue", captured=1.4)
+                result = await pending
+                assert not result.isError
+                data = json.loads(result.content[0].text)
+                assert data["action"] and data["mode"] == "background"
+                if missing:
+                    assert len(result.content) == 1 and "observation_error" in data
+                    assert "Do not repeat" in data["next_step"]
+                else:
+                    assert result.content[1].mimeType == "image/jpeg"
+                    assert data["seq"] == 21 and data["observation_id"] != token
+                assert (await mcp.call_tool("freefall_step", args)).isError
+                assert session.serial == 1
+
+    asyncio.run(run())
+
+
+def test_no_mcp_screenshot_after_capture_guard_trips():
+    from types import SimpleNamespace
+
+    async def run():
+        async with client() as (_, session):
+            session.frame_guard = SimpleNamespace(tripped=True)
+            with pytest.raises(ValueError, match="Screen unavailable"):
+                await session.call("observe")
+            assert session._observation is None
+
+    asyncio.run(run())

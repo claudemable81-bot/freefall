@@ -353,6 +353,7 @@ class Session:
         self._frame_hold: tuple[str, float] | None = None
         self._frame_generation = 0
         self._observation = None
+        self.observation_after = None
         # The brain's half of the owner proof (Hub.owner_proof), sent back in
         # session.created so the app knows this is the brain it started.
         self.owner_proof = None
@@ -1941,9 +1942,22 @@ class Session:
                 if not await self.ring.wait_first():
                     raise ValueError("no screen frame")
                 await self.fresh()
+                after = self.observation_after
+                if after is not None:
+                    generation = self._frame_generation
+                    latest = await self.ring.wait_change_after(after[0], 1.5, after[1], latest_only=True)
+                    if self.frame_hold() is not None or generation != self._frame_generation or self.guard_tripped():
+                        raise ValueError(self.held_message())
+                    if latest is None or self.observation_after != after or latest is not self.ring.newest():
+                        raise ValueError("Waiting for a post-action screen. Call freefall_observe again.")
+                    self.observation_after = None
+                    await self.fresh()
                 f = self.ring.newest()
+                key = self._view_key(f)
+                if key is None:
+                    raise ValueError("Screen unavailable. Wait for a fresh, permitted frame.")
                 observation_id = uuid.uuid4().hex
-                self._observation = (observation_id, self._view_key(f))
+                self._observation = (observation_id, key)
                 return dict(
                     observation_id=observation_id,
                     width=f.width,
@@ -1986,7 +2000,9 @@ class Session:
                             log(f"refused run_task: {exc}")
                             raise
                 return await self.start(**args, user=False)  # an MCP client, not the user
-            case "act":
+            case "act" | "step":
+                if op == "step" and not args.get("observation_id"):
+                    raise ValueError("Call freefall_observe first and supply its observation_id.")
                 self.idle()
                 self.validate_mode(self.mode)
 
@@ -2009,7 +2025,21 @@ class Session:
                     check_view()
                     brain = self.brain()
                     brain.executor.check_view = check_view
-                    return await brain.raw(args["lines"])
+                    outcome = await brain.raw(args["lines"])
+                    if op == "act":
+                        return outcome
+                    # Keep ownership of this turn through the follow-up capture.
+                    # A missing frame must not trigger a retry of the command.
+                    try:
+                        view = await self.call("observe")
+                    except ValueError as exc:
+                        return dict(
+                            action=outcome,
+                            mode=self.mode,
+                            observation_error=str(exc),
+                            next_step="Observe again before deciding what to do. Do not repeat the action automatically.",
+                        )
+                    return dict(view, action=outcome)
 
                 self.job = asyncio.create_task(act())
                 try:

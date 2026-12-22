@@ -35,7 +35,7 @@ git clone https://github.com/claudemable81-bot/freefall.git freefall-mac
 ./freefall-mac/scripts/setup-claude.sh
 ```
 
-The script builds the Mac client, checks the MCP tools, registers the exact local checkout for this project and opens Freefall. It uses the source build's stable signing identity. The default build may create a local signing keychain. No Claude account credentials are copied. For an existing build, run `scripts/setup-claude.sh --connect-only` by path from the intended project. Use `--no-open` to build and register without launching.
+The script builds the Mac client, checks the MCP tools with a simulated click and a follow-up screenshot, registers the exact local checkout for this project and opens Freefall. It uses the source build's stable signing identity. The default build may create a local signing keychain. No Claude account credentials are copied. For an existing build, run `scripts/setup-claude.sh --connect-only` by path from the intended project. Use `--no-open` to build and register without launching.
 
 Reconnect Freefall in Claude Code with `/mcp` or restart Claude Code. Ask it to call `freefall_connection` first. A connected MCP process alone does not mean the Mac is ready. The Claude launcher refuses screen requests and actions while the Mac client is disconnected. Remove the registration from the same project with `claude mcp remove freefall -s local`.
 
@@ -346,6 +346,7 @@ Tools:
 | `freefall_observe` | Latest frame, pixel dimensions, mode, tasks and one-use observation ID |
 | `freefall_run_task` | Start a task (`text`, `mode`, optional `provider` and `decider`); returns a task id |
 | `freefall_task_status`, `freefall_tasks` | Follow one task or list them |
+| `freefall_step` | Pass a single `line` and the latest `observation_id` for a guarded action, its outcome and the next screen in one call |
 | `freefall_act` | Send validated commands through safety. Pass `observation_id` with one command to reject a changed screen |
 | `freefall_decide` | Ask the decision model typed questions about the current frame |
 | `freefall_point` | Hand one mouse step (`Click the "Apply" button`) to the optional pointer lane |
