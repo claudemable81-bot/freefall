@@ -101,8 +101,12 @@ class VoicePipeline:
         try:
             async with asyncio.timeout(5.0):
                 answers = await self.decider.decide(questions, text=text)
-            probs = [a.probability for a in answers if a.probability is not None]
-            return (min(probs) if probs else None), (time.perf_counter() - t0) * 1000
+            # A positive address score alone cannot establish completeness.
+            scores = {a.name: a.probability for a in answers if a.kind == "predicate"}
+            probs = [p for q in questions if (p := scores.get(q.name)) is not None and 0 <= p <= 1]
+            if len(answers) != len(questions) or len(probs) != len(questions):
+                return None, (time.perf_counter() - t0) * 1000
+            return min(probs), (time.perf_counter() - t0) * 1000
         except Exception:
             return None, (time.perf_counter() - t0) * 1000
 
@@ -169,6 +173,7 @@ class VoicePipeline:
                 # Copy the utterance so far only when we can submit it.
                 partial_due = (
                     accept_partials
+                    and not self._fired  # only the final transcript can update a started task
                     and (pending is None or pending.done())
                     and time.monotonic() - last_partial >= self.partial_every_s
                 )

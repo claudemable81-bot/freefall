@@ -1,7 +1,7 @@
 """Instant commands: a small English grammar matched before any model call.
 
     open <app or folder>       -> open "<name>"
-    scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3)
+    scroll up|down [N]         -> scroll X Y 0 DY   (N notches of 3 lines, default 3; explicit lines count individually)
     scroll down a [full] page | page down | scroll up 2 pages | half a page
                                -> scroll X Y 0 DY   (a page is 85% of the frame height)
     next tab | previous tab    -> press control+tab | press control+shift+tab
@@ -58,7 +58,8 @@ _POLITE = re.compile(r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can you
 # separator and strip the rest. On a miss, \s+ retries at every space in a run.
 _PLEASE_SUFFIX = re.compile(r"\splease[.!]*$", re.I)
 _SCROLL = re.compile(
-    r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
+    r"^scroll\s+(up|down)(?:\s+(?:by\s+)?(\d{1,3}|one|two|three|four|five)"
+    r"(?:\s+(times?|notches|notch|steps?|lines?))?|\s+(a\s+(?:little\s+)?bit|a\s+little|a\s+lot|more))?$",
     re.I,
 )
 _NUM = {"a": 1, "one": 1, "1": 1, "two": 2, "three": 3, "four": 4, "five": 5}
@@ -182,7 +183,7 @@ def _quoted(s: str) -> str | None:
     s = s.strip()
     if len(s) >= 2 and s[0] == s[-1] and s[0] in "\"'“":
         return s[1:-1]
-    if len(s) >= 2 and s[0] == "“" and s[-1] == "”":
+    if len(s) >= 2 and (s[0], s[-1]) in (("“", "”"), ("‘", "’")):
         return s[1:-1]
     return None
 
@@ -235,7 +236,9 @@ def match(
                     link = retry
             if link:
                 return Intent("open", text=link)
-    s = request.replace("’", "'").rstrip(" .!").strip()
+    s = request.rstrip(" .!").strip()
+    if not re.match(r"^type\s", s, re.I):
+        s = s.replace("’", "'")
     if not s:
         return None
     low = s.lower()
@@ -269,7 +272,7 @@ def match(
             # Unquoted: literal text only when it does not read like a task
             # ("type a reply to Anna" goes to the model; quote it to type it).
             body = rest
-            if _ARTICLE.match(body) or _TASKY.search(body):
+            if body.startswith(('"', "'", "“", "‘")) or _ARTICLE.match(body) or _TASKY.search(body):
                 return None
         if not body or len(body) > MAX_TYPE_CHARS or "\n" in body or not body.isprintable():
             return None
@@ -296,11 +299,13 @@ def match(
         sign = 1 if m.group(1) == "down" else -1
         notches = DEFAULT_NOTCHES
         if m.group(2):
-            notches = int(m.group(2))
+            notches = _NUM.get(m.group(2)) or int(m.group(2))
             if not 1 <= notches <= MAX_NOTCHES:
                 return None
-        elif m.group(3):
-            word = m.group(3)
+            if m.group(3) in ("line", "lines"):
+                return Intent("scroll", dy=sign * notches * (NOTCH_PX // 3))
+        elif m.group(4):
+            word = m.group(4)
             notches = 8 if "lot" in word else DEFAULT_NOTCHES if word == "more" else 1
         return Intent("scroll", dy=sign * notches * NOTCH_PX)
 

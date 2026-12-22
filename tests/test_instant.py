@@ -27,6 +27,12 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
 @pytest.mark.parametrize(
     "text, kind, extra",
     [
+        ("scroll down three lines", "scroll", dict(dy=120)),
+        ("scroll up by one line", "scroll", dict(dy=-40)),
+        ("scroll down 2 lines", "scroll", dict(dy=80)),
+        ("scroll up two notches", "scroll", dict(dy=-240)),
+        ("type ‘a note for later’", "type", dict(text="a note for later")),
+        ("type “I’ll be there!”", "type", dict(text="I’ll be there!")),
         ("scroll down", "scroll", dict(dy=360)),
         ("Scroll up 5", "scroll", dict(dy=-600)),
         ("scroll down by 2 notches", "scroll", dict(dy=240)),
@@ -98,6 +104,9 @@ def test_grammar_matches(text, kind, extra):
         "press the blue button",
         "scroll down and click buy",
         "scroll down 500",
+        "scroll down two lines and click",
+        "scroll up 0 lines",
+        'type "unfinished',
         "click the Send button",
         "again",  # no scroll yet
         "a little more",
