@@ -618,3 +618,30 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+def test_second_request_cannot_redirect_a_click_waiting_for_a_frame(monkeypatch):
+    NoNetwork(monkeypatch)
+
+    async def run():
+        async with client("drive") as (ws, s):
+            waiting, resume = asyncio.Event(), asyncio.Event()
+            fresh = s.fresh
+
+            async def delayed(**kwargs):
+                waiting.set()
+                await resume.wait()
+                await fresh(**kwargs)
+
+            monkeypatch.setattr(s, "fresh", delayed)
+            await send(ws, "input.text.append", text="click", pointer=dict(x=110, y=60))
+            await asyncio.wait_for(waiting.wait(), 2)
+            await send(ws, "input.text.append", text="click", pointer=dict(x=132, y=74))
+            await until(ws, "error")
+            resume.set()
+            command = (await until(ws, "computer.commands"))["cmds"][0]
+            await ack(ws, command)
+            await asyncio.wait_for(s.job, 2)
+            assert command["line"] == "click 20 20"
+
+    asyncio.run(run())
